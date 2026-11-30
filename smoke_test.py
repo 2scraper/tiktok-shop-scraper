@@ -2267,6 +2267,11 @@ def check_a_browser_that_closes_mid_run_is_a_transport_failure():
         check("page_flow recognises %s's closed browser" % name,
               getattr(page_flow, "browser_gone", lambda e: False)(
                   type(type_name, (Exception,), {})(message)))
+    in_flight = type("NetworkError", (Exception,), {})(
+        "Protocol error Runtime.callFunctionOn: Target closed.")
+    check("page_flow recognises pyppeteer's in-flight call on a closed "
+          "browser", getattr(page_flow, "browser_gone", lambda e: False)(
+              in_flight))
     for message in PAGE_NAVIGATING:
         check("page_flow leaves %r alone" % message[:40],
               not getattr(page_flow, "browser_gone", lambda e: True)(

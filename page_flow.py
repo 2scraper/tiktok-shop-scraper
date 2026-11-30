@@ -41,6 +41,7 @@ being wrong about it is a silent wrong answer.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable, Optional
 
@@ -128,13 +129,17 @@ _BROWSER_GONE_MARKERS = (
     "Session closed. Most likely the page has been closed",    # pyppeteer
     "invalid session id",                                      # Selenium
 )
+# pyppeteer, when Chromium dies while a call is already in flight:
+# "Protocol error Runtime.callFunctionOn: Target closed."
+_TARGET_CLOSED_RE = re.compile(r"Protocol error [\w.]+: Target closed")
 
 
 def browser_gone(exc: BaseException) -> bool:
     """True when `exc` means the browser itself is gone, not a busy page."""
     text = str(exc)
     return (type(exc).__name__ in _BROWSER_GONE_TYPES
-            or any(marker in text for marker in _BROWSER_GONE_MARKERS))
+            or any(marker in text for marker in _BROWSER_GONE_MARKERS)
+            or bool(_TARGET_CLOSED_RE.search(text)))
 
 
 # ---------------------------------------------------------------------------
