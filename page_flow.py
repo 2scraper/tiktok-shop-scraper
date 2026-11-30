@@ -115,6 +115,28 @@ def wait_for_count(count: Callable[[str], int], selector: str, minimum: int,
         time.sleep(poll_ms / 1000.0)
 
 
+# What each driver raises once the browser behind it is gone. Measured
+# 2026-11-27 by killing a local Chromium under each driver: Playwright over
+# CDP still reported is_closed() False and is_connected() True, so the
+# exception is the only reliable sign. Matched by class NAME and text so
+# this module needs no driver installed. A page that is merely navigating
+# raises something else ("page is navigating", "Execution context was
+# destroyed") and stays a quiet retry.
+_BROWSER_GONE_TYPES = ("TargetClosedError", "InvalidSessionIdException")
+_BROWSER_GONE_MARKERS = (
+    "Target page, context or browser has been closed",         # Playwright
+    "Session closed. Most likely the page has been closed",    # pyppeteer
+    "invalid session id",                                      # Selenium
+)
+
+
+def browser_gone(exc: BaseException) -> bool:
+    """True when `exc` means the browser itself is gone, not a busy page."""
+    text = str(exc)
+    return (type(exc).__name__ in _BROWSER_GONE_TYPES
+            or any(marker in text for marker in _BROWSER_GONE_MARKERS))
+
+
 # ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------

@@ -369,18 +369,35 @@ class _BrowserSession:
         result = self._fetch(url) or {}
         return result.get("status"), result.get("text")
 
+    def _gone(self, exc: BaseException) -> bool:
+        """The browser is gone: its own error says so, or the CDP connection
+        has dropped. The second is the only sign when the browser died
+        BETWEEN calls — measured 2026-11-27, a read then never settles, and
+        what comes back is this loop's timeout rather than an error."""
+        if page_flow.browser_gone(exc):
+            return True
+        connection = getattr(self.browser, "_connection", None)
+        return not getattr(connection, "_connected", True)
+
     def goto(self, url: str) -> Optional[int]:
-        response = self.loop.run(
-            self.page.goto(url, {"waitUntil": "domcontentloaded",
-                                 "timeout": NAVIGATION_TIMEOUT_MS}),
-            timeout=NAVIGATION_TIMEOUT_MS / 1000.0 + 5)
+        try:
+            response = self.loop.run(
+                self.page.goto(url, {"waitUntil": "domcontentloaded",
+                                     "timeout": NAVIGATION_TIMEOUT_MS}),
+                timeout=NAVIGATION_TIMEOUT_MS / 1000.0 + 5)
+        except Exception as exc:                       # noqa: BLE001
+            if self._gone(exc):
+                raise _browser_closed(exc) from None
+            raise
         self._url = url
         return getattr(response, "status", None)
 
     def content(self) -> str:
         try:
             return self.loop.run(self.page.content(), timeout=30) or ""
-        except Exception:                              # noqa: BLE001
+        except Exception as exc:                       # noqa: BLE001
+            if self._gone(exc):
+                raise _browser_closed(exc) from None
             return ""
 
     def count_selector(self, selector: str) -> int:
@@ -388,7 +405,9 @@ class _BrowserSession:
             found = self.loop.run(self.page.querySelectorAll(selector),
                                   timeout=30)
             return len(found or [])
-        except Exception:                              # noqa: BLE001
+        except Exception as exc:                       # noqa: BLE001
+            if self._gone(exc):
+                raise _browser_closed(exc) from None
             return 0
 
     def evaluate(self, js: str, arg: Any = None) -> Any:
@@ -457,6 +476,20 @@ class _BrowserSession:
 
 class _TransportError(RuntimeError):
     """A transport-level failure, already masked."""
+
+
+def _browser_closed(exc: BaseException) -> "_TransportError":
+    """The transport error a session raises once its browser is gone.
+
+    Measured 2026-11-27 by killing Chromium mid-run under each driver: the
+    driver's own "browser closed" exception escaped the navigation as an
+    uncaught crash (exit 1). As a `_TransportError` it takes the failed-page
+    path every other transport fault takes — exit 6 with the rows gathered
+    before it kept, exit 5 before any row.
+    """
+    text = str(exc).splitlines()[0][:200] if str(exc) else ""
+    return _TransportError(_mask_credentials(
+        "the browser closed: %s: %s" % (type(exc).__name__, text)))
 
 
 class RemoteBrowserError(RuntimeError):
@@ -744,7 +777,7 @@ def _prime_session(session, args, url: str) -> Optional[int]:
             #
             # WARM_DWELL_MS is what the successful probe used.
             session.dwell(WARM_DWELL_MS)
-        except DriverError as exc:
+        except DriverError + (_TransportError,) as exc:
             failure = _proxy_failure(exc)
             if failure:
                 raise

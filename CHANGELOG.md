@@ -5,6 +5,13 @@ format; SemVer as closely as a CLI toolkit can manage.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A browser that closes mid-run no longer crashes the run or throws away the products already read.**
+  > Behaviour change: such a run now exits **6** (partial: the products read before it are written and the failed one is in `pages_failed`) or **5** (nothing read yet), instead of **1** (crash).
+
+  Measured 2026-11-30 by killing Chromium during a run under each engine: Playwright's `TargetClosedError`, Selenium's `InvalidSessionIdException` and pyppeteer's "Session closed" `NetworkError` escaped the product navigation as an uncaught exception. A browser that died during a page read was also read as an empty page, which could be reported as a block. All three engines now turn a closed browser into the transport error their fetch loop already handles; a page that is only navigating is still read quietly as before. pyppeteer also checks its CDP connection when a navigation or read fails, since a browser that died between calls only shows up as a timeout.
+
 ### Changed
 
 - CI only: the offline-checks job runs on `ubuntu-24.04` instead of `ubuntu-latest`, which moved to Ubuntu 26.04, where `actions/setup-python` has no Python 3.9 build. 3.9 stays the supported floor.
