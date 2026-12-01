@@ -2175,6 +2175,175 @@ def check_ci_greps_for_a_sentinel_this_suite_can_actually_emit():
           "nothing in tests.yml checks for the suite's summary line")
 
 
+# What each driver raised once its browser was gone, measured 2026-11-27 by
+# killing a local Chromium under each one: (class name, message).
+BROWSER_GONE = {
+    "playwright_scraper": ("TargetClosedError", "Page.goto: Target page, "
+                           "context or browser has been closed"),
+    "puppeteer_scraper": ("NetworkError", "Protocol Error (Page.navigate): "
+                          "Session closed. Most likely the page has been "
+                          "closed."),
+    "selenium_scraper": ("InvalidSessionIdException", "Message: invalid "
+                         "session id: session deleted as the browser has "
+                         "closed the connection"),
+}
+# ...and what a page that is only navigating raises, which must stay a
+# quiet read.
+PAGE_NAVIGATING = (
+    "Page.content: Unable to retrieve content because the page is "
+    "navigating and changing the content.",
+    "Execution context was destroyed, most likely because of a navigation.",
+)
+
+
+def _driver_error(engine, name, message):
+    """An exception of the engine's own driver family, named as measured."""
+    return type(name, (engine.DriverError[0],), {})(message)
+
+
+def _raise(exc):
+    raise exc
+
+
+def _closing_session(engine, pages, close_on, where="goto"):
+    """A real `_BrowserSession` over a fake driver. Navigation N serves
+    `pages[N-1]`; on navigation `close_on` the browser goes away, in `goto`
+    itself or in a read after it (`content` or `count`)."""
+    name = engine.__name__
+    gone = _driver_error(engine, *BROWSER_GONE[name])
+    state = {"navs": 0}
+
+    def navigate(url):
+        state["navs"] += 1
+        if state["navs"] >= close_on and where == "goto":
+            raise gone
+        return types.SimpleNamespace(status=200)
+
+    def read():
+        if state["navs"] >= close_on and where == "content":
+            raise gone
+        return pages[state["navs"] - 1]
+
+    def found(_selector=None):
+        if state["navs"] >= close_on and where == "count":
+            raise gone
+        return [object()]
+
+    if name == "playwright_scraper":
+        page = types.SimpleNamespace(
+            goto=lambda url, **kw: navigate(url), content=read,
+            query_selector_all=found)
+        return engine._BrowserSession(None, None, page, None, None)
+    if name == "selenium_scraper":
+        class Driver:
+            set_page_load_timeout = staticmethod(lambda seconds: None)
+            get = staticmethod(navigate)
+            find_elements = staticmethod(lambda by, selector: found())
+
+            @property
+            def page_source(self):
+                return read()
+        return engine._BrowserSession(Driver(), None, None)
+
+    class Loop:  # pyppeteer: each page call hands the loop a thunk
+        @staticmethod
+        def run(thunk, timeout=None):
+            return thunk()
+    page = types.SimpleNamespace(
+        goto=lambda url, options=None: (lambda: navigate(url)),
+        content=lambda: read, querySelectorAll=lambda sel: found)
+    browser = types.SimpleNamespace(
+        _connection=types.SimpleNamespace(_connected=True))
+    return engine._BrowserSession(Loop(), browser, page, None, None)
+
+
+def check_a_browser_that_closes_mid_run_is_a_transport_failure():
+    """Measured 2026-11-27 by killing Chromium mid-run under each engine:
+    the driver's "browser closed" exception escaped the product navigation,
+    so the run ended as an uncaught crash (exit 1) and the products already
+    read were thrown away. A browser that went away is a transport failure:
+    exit 6 with the rows gathered before it written, exit 5 before any."""
+    for name, (type_name, message) in BROWSER_GONE.items():
+        check("page_flow recognises %s's closed browser" % name,
+              getattr(page_flow, "browser_gone", lambda e: False)(
+                  type(type_name, (Exception,), {})(message)))
+    in_flight = type("NetworkError", (Exception,), {})(
+        "Protocol error Runtime.callFunctionOn: Target closed.")
+    check("page_flow recognises pyppeteer's in-flight call on a closed "
+          "browser", getattr(page_flow, "browser_gone", lambda e: False)(
+              in_flight))
+    for message in PAGE_NAVIGATING:
+        check("page_flow leaves %r alone" % message[:40],
+              not getattr(page_flow, "browser_gone", lambda e: True)(
+                  type("Error", (Exception,), {})(message)))
+
+    served = page("product")
+    second = "1729384756473829102"
+    for name in ENGINES:
+        engine = _import_engine(name)
+        if engine is None:
+            continue
+
+        # The session layer: a dead browser is a transport error from
+        # every read, a navigating page is still a quiet empty read.
+        for where in ("goto", "content", "count"):
+            session = _closing_session(engine, [""], 1, where)
+            try:
+                session.goto("https://shop.tiktok.com/x")
+                session.content()
+                session.count_selector("body")
+                raised = None
+            except Exception as exc:                   # noqa: BLE001
+                raised = exc
+            check("%s: a browser closed in %s is a _TransportError"
+                  % (name, where), isinstance(raised, engine._TransportError),
+                  "got %r" % raised)
+            check("%s: ...naming what happened" % name,
+                  "the browser closed" in str(raised))
+        busy = _closing_session(engine, [served], 99)
+        busy.goto("https://shop.tiktok.com/x")
+        navigating = _driver_error(engine, "Error", PAGE_NAVIGATING[0])
+        if name == "playwright_scraper":
+            busy.page.content = lambda: _raise(navigating)
+        elif name == "puppeteer_scraper":
+            busy.page.content = lambda: (lambda: _raise(navigating))
+        if name != "selenium_scraper":
+            equal("%s: a navigating page is still a quiet empty read" % name,
+                  busy.content(), "")
+
+        # The run: product 2's browser goes away, product 1's row is kept.
+        for close_on, where, want in ((2, "goto", 6), (2, "content", 6),
+                                      (1, "goto", 5)):
+            label = "%s: closed in %s on product %d" % (name, where, close_on)
+            args = _fault_args(engine, url="1732432759321694958," + second)
+            box = {"session": _closing_session(engine, [served], close_on,
+                                               where), "prime_url": "u"}
+            crashed = None
+            buf = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, \
+                    redirect_stdout(buf), redirect_stderr(buf):
+                try:
+                    rows, meta = engine._run_product(box, None, args, None)
+                    rc = output_writer.finish_run(
+                        rows, os.path.join(tmp, "out"), "json", False,
+                        blocked=bool(meta.get("blocked")),
+                        stop_reason=meta["stop_reason"], pages_requested=2,
+                        pages_completed=int(meta.get("pages_completed") or 0),
+                        pages_failed=meta.get("pages_failed"),
+                        start_url="u", final_url="u", mode="product")
+                    written = os.path.exists(os.path.join(tmp, "out.json"))
+                except Exception as exc:               # noqa: BLE001
+                    crashed, rc, written, meta = exc, 1, False, {}
+            equal("%s: exit code" % label, rc, want)
+            check("%s: not a crash" % label, crashed is None,
+                  "%s: %s" % (type(crashed).__name__, crashed))
+            if want == 6:
+                check("%s: product 1's row is written" % label, written)
+                equal("%s: the failed product is named" % label,
+                      meta.get("pages_failed"), [2])
+                equal("%s: not a block" % label, meta.get("blocked"), False)
+
+
 def main():
     global VERBOSE
     parser = argparse.ArgumentParser(description="tiktok-shop-scraper offline suite")

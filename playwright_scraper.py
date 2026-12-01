@@ -213,20 +213,29 @@ class _BrowserSession:
             raise _TransportError(_mask_credentials(exc)) from exc
 
     def goto(self, url: str) -> Optional[int]:
-        response = self.page.goto(url, timeout=NAVIGATION_TIMEOUT_MS,
-                                  wait_until="domcontentloaded")
+        try:
+            response = self.page.goto(url, timeout=NAVIGATION_TIMEOUT_MS,
+                                      wait_until="domcontentloaded")
+        except PWError as exc:
+            if page_flow.browser_gone(exc):
+                raise _browser_closed(exc) from None
+            raise
         return response.status if response else None
 
     def content(self) -> str:
         try:
             return self.page.content()
-        except PWError:
+        except PWError as exc:
+            if page_flow.browser_gone(exc):
+                raise _browser_closed(exc) from None
             return ""
 
     def count_selector(self, selector: str) -> int:
         try:
             return len(self.page.query_selector_all(selector))
-        except PWError:
+        except PWError as exc:
+            if page_flow.browser_gone(exc):
+                raise _browser_closed(exc) from None
             return 0
 
     def evaluate(self, js: str, arg: Any = None) -> Any:
@@ -317,6 +326,20 @@ class _BrowserSession:
 
 class _TransportError(RuntimeError):
     """A transport-level failure, already masked."""
+
+
+def _browser_closed(exc: BaseException) -> "_TransportError":
+    """The transport error a session raises once its browser is gone.
+
+    Measured 2026-11-27 by killing Chromium mid-run under each driver: the
+    driver's own "browser closed" exception escaped the navigation as an
+    uncaught crash (exit 1). As a `_TransportError` it takes the failed-page
+    path every other transport fault takes — exit 6 with the rows gathered
+    before it kept, exit 5 before any row.
+    """
+    text = str(exc).splitlines()[0][:200] if str(exc) else ""
+    return _TransportError(_mask_credentials(
+        "the browser closed: %s: %s" % (type(exc).__name__, text)))
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +593,7 @@ def _prime_session(session, args, url: str) -> Optional[int]:
             #
             # WARM_DWELL_MS is what the successful probe used.
             session.dwell(WARM_DWELL_MS)
-        except DriverError as exc:
+        except DriverError + (_TransportError,) as exc:
             failure = _proxy_failure(exc)
             if failure:
                 raise
