@@ -7,6 +7,7 @@ format; SemVer as closely as a CLI toolkit can manage.
 
 ### Fixed
 
+- **A proxy's or Scraping Browser endpoint's login is no longer printed in logs.** The credential masker replaced the password with `***` but kept the login, which names the 2Captcha account (and, for a Scraping Browser endpoint, the profile). Logged URLs now read `***:***@host:port`. Seen 2026-12-02 in this family's public CI logs.
 - **A browser that closes mid-run no longer crashes the run or throws away the products already read.**
   > Behaviour change: such a run now exits **6** (partial: the products read before it are written and the failed one is in `pages_failed`) or **5** (nothing read yet), instead of **1** (crash).
 
